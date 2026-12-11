@@ -40,10 +40,10 @@ func digest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s scope) validate() error {
+func (s scope) validate(maxWeights int) error {
 	if s.Protocol != protocol || s.Q != 18 || s.M < 1 || s.M > 4096 || s.N < 1 || s.N > 16384 ||
 		s.K < 2 || s.K > 16384 || s.Layer < 0 || s.Position < 0 || len(s.Model) == 0 || len(s.Model) > 128 ||
-		len(s.Operation) == 0 || len(s.Operation) > 128 || s.M*s.K > 1<<25 || s.K*s.N > 1<<25 || s.M*s.N > 1<<22 {
+		len(s.Operation) == 0 || len(s.Operation) > 128 || s.M*s.K > 1<<25 || s.K*s.N > maxWeights || s.M*s.N > 1<<22 {
 		return errors.New("invalid tensor statement dimensions or scope")
 	}
 	for _, encoded := range []string{s.Request, s.Prompt, s.KVBefore, s.KVAfter, s.Left, s.Right} {
@@ -71,7 +71,7 @@ func file(name string, size int) ([]byte, error) {
 	return data, err
 }
 
-func loadScope() (scope, []byte, error) {
+func loadScope(maxWeights int) (scope, []byte, error) {
 	var s scope
 	f, err := os.Open(jobFile("scope.json"))
 	if err != nil {
@@ -90,7 +90,7 @@ func loadScope() (scope, []byte, error) {
 	if err = parser.Decode(new(any)); err != io.EOF {
 		return s, nil, errors.New("trailing statement data")
 	}
-	return s, data, s.validate()
+	return s, data, s.validate(maxWeights)
 }
 
 func bases(statement []byte, m, n int) (polynomial.MultiLin, polynomial.MultiLin, error) {
@@ -271,7 +271,7 @@ func gkrProof(prove bool, assignment gkr.WireAssignment, want fr.Element, statem
 
 func run(operation string) error {
 	begin := time.Now()
-	s, scopeBytes, err := loadScope()
+	s, scopeBytes, err := loadScope(1 << 25)
 	if err != nil {
 		return err
 	}
@@ -321,7 +321,7 @@ func run(operation string) error {
 }
 
 func main() {
-	if len(os.Args) < 2 || len(os.Args) > 3 && os.Args[1] != "compact-prove" {
+	if len(os.Args) < 2 || len(os.Args) > 3 && !multipleJobs(os.Args[1]) {
 		fmt.Fprintln(os.Stderr, "expected a proof operation and optional job directory")
 		os.Exit(2)
 	}
@@ -330,19 +330,27 @@ func main() {
 	}
 	var err error
 	switch operation := os.Args[1]; operation {
+	case "prover-worker":
+		if len(os.Args) != 3 {
+			err = errors.New("expected a persistent proving operation")
+		} else {
+			err = serveProver(os.Args[2])
+		}
 	case "prove", "verify":
 		err = run(operation)
-	case "compact-model", "compact-issue", "compact-prove", "compact-verify", "compact-key":
+	case "compact-model", "compact-issue", "compact-prove", "compact-prove-open", "compact-verify", "compact-verify-open", "compact-key":
 		err = runCompact(operation)
-		if operation == "compact-prove" && len(os.Args) > 3 {
-			for _, folder := range os.Args[3:] {
-				if err != nil {
-					break
-				}
-				jobRoot = folder
-				err = runCompact(operation)
-			}
-		}
+		err = runAdditionalJobs(operation, err, runCompact)
+	case "layer-key", "layer-evaluate", "layer-prove", "layer-verify":
+		err = runLayerStage(operation)
+		err = runAdditionalJobs(operation, err, runLayerStage)
+	case "private-bind":
+		bind := func(string) error { return bindPrivateFile() }
+		err = runAdditionalJobs(operation, bind(operation), bind)
+	case "private-stage-key", "private-stage-prove", "private-stage-verify":
+		err = runAdditionalJobs(operation, runPrivateStage(operation), runPrivateStage)
+	case "private-projection-key", "private-projection-prove", "private-projection-verify":
+		err = runAdditionalJobs(operation, runPrivateProjection(operation), runPrivateProjection)
 	default:
 		err = errors.New("unknown proof operation")
 	}
@@ -350,4 +358,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func multipleJobs(operation string) bool {
+	switch operation {
+	case "compact-prove", "compact-prove-open", "compact-verify-open", "layer-prove", "layer-verify",
+		"private-bind", "private-stage-prove", "private-stage-verify", "private-projection-prove", "private-projection-verify":
+		return true
+	default:
+		return false
+	}
+}
+
+func runAdditionalJobs(operation string, err error, run func(string) error) error {
+	for i := 3; err == nil && i < len(os.Args); i++ {
+		jobRoot = os.Args[i]
+		err = run(operation)
+	}
+	return err
 }

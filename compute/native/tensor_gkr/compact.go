@@ -12,6 +12,8 @@ import (
 	"math/bits"
 	"os"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,12 +34,27 @@ type modelCommitment struct {
 
 func reportCompact(phase string, data map[string]any) error {
 	data["phase"] = phase
+	if runtime.GOOS == "linux" {
+		if status, err := os.ReadFile("/proc/self/status"); err == nil {
+			for _, line := range strings.Split(string(status), "\n") {
+				if strings.HasPrefix(line, "VmHWM:") {
+					values := strings.Fields(line)
+					if len(values) == 3 {
+						if kib, err := strconv.ParseUint(values[1], 10, 64); err == nil {
+							data["process_peak_resident_bytes"] = kib * 1024
+						}
+					}
+					break
+				}
+			}
+		}
+	}
 	return json.NewEncoder(os.Stdout).Encode(data)
 }
 
 func compactScope() (scope, [32]byte, error) {
-	s, encoded, err := loadScope()
-	if err == nil && (s.M != 1 || s.K < 4 || s.N < 2 || s.K > 4096 || s.N > 4096 ||
+	s, encoded, err := loadScope(1 << 26)
+	if err == nil && (s.M != 1 || s.K < 4 || s.N < 2 || s.N > 4096 ||
 		bits.OnesCount(uint(s.K)) != 1 || bits.OnesCount(uint(s.N)) != 1) {
 		err = errors.New("compact projection requires one token and power-of-two dimensions")
 	}
@@ -70,11 +87,11 @@ func knownModel(s scope) ([]bn254.G1Affine, [32]byte, error) {
 	return points, sha256.Sum256(expected), err
 }
 
-func lanes32(data []byte) ([]int32, error) {
+func lanes32(data []byte, bound int32) ([]int32, error) {
 	lanes := make([]int32, len(data)/4)
 	for i := range lanes {
 		lanes[i] = int32(binary.LittleEndian.Uint32(data[4*i:]))
-		if lanes[i] <= -(1<<24) || lanes[i] >= 1<<24 {
+		if lanes[i] <= -bound || lanes[i] >= bound {
 			return nil, errors.New("lane outside signed Q18 input bounds")
 		}
 	}
@@ -89,24 +106,36 @@ func verifiedWeights(s scope) ([]int32, error) {
 	if digest(encoded) != s.Right {
 		return nil, errors.New("weight fixture differs from the pinned source")
 	}
-	return lanes32(encoded)
+	return lanes32(encoded, 1<<24)
 }
 
 func verifiedActivation(s scope) (polynomial.MultiLin, error) {
-	encoded, err := file("left.bin", s.K*4)
+	width, bound := 4, int64(laneBound)
+	switch {
+	case strings.HasPrefix(s.Operation, "wide-gated."):
+		width, bound = 8, 1<<wideGateBits
+	case strings.HasPrefix(s.Operation, "wide."):
+		width, bound = 8, 1<<wideLaneBits
+	}
+	encoded, err := file("left.bin", s.K*width)
 	if err != nil {
 		return nil, err
 	}
 	if digest(encoded) != s.Left {
 		return nil, errors.New("activation fixture differs from the issued scope")
 	}
-	lanes, err := lanes32(encoded)
-	if err != nil {
-		return nil, err
-	}
-	result := make(polynomial.MultiLin, len(lanes))
-	for i := range lanes {
-		result[i].SetInt64(int64(lanes[i]))
+	result := make(polynomial.MultiLin, s.K)
+	for i := range result {
+		var lane int64
+		if width == 4 {
+			lane = int64(int32(binary.LittleEndian.Uint32(encoded[i*width:])))
+		} else {
+			lane = int64(binary.LittleEndian.Uint64(encoded[i*width:]))
+		}
+		if lane <= -bound || lane >= bound {
+			return nil, errors.New("activation lane outside the signed Q18 policy")
+		}
+		result[i].SetInt64(lane)
 	}
 	return result, nil
 }
@@ -186,17 +215,24 @@ func activationTag(scopeHash, modelHash [32]byte) [32]byte {
 	return sha256.Sum256(bytes.Join([][]byte{[]byte(compactProtocol + "/activation\x00"), scopeHash[:], modelHash[:]}, nil))
 }
 
-func issueCompact(s scope, tag [32]byte, width int) error {
-	start := time.Now()
+func activationCommitment(s scope, tag [32]byte, width int) ([]byte, []bn254.G1Affine, error) {
 	activation, err := verifiedActivation(s)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	rows, err := commitRows(activation, width)
 	if err != nil {
+		return nil, nil, err
+	}
+	return append(tag[:], encodePoints(rows)...), rows, nil
+}
+
+func issueCompact(s scope, tag [32]byte, width int) error {
+	start := time.Now()
+	encoded, _, err := activationCommitment(s, tag, width)
+	if err != nil {
 		return err
 	}
-	encoded := append(tag[:], encodePoints(rows)...)
 	if err := os.WriteFile(jobFile("activation.commit"), encoded, 0600); err != nil {
 		return err
 	}
@@ -382,6 +418,16 @@ func runCompact(operation string) error {
 	if operation == "compact-issue" {
 		return issueCompact(s, tag, width)
 	}
+	if operation == "compact-verify-open" {
+		activation, rows, err := activationCommitment(s, tag, width)
+		if err != nil {
+			return err
+		}
+		return verifyCompact(s, start, tag, activation, rows, weights)
+	}
+	if operation == "compact-prove-open" {
+		return proveCompact(s, start, tag, nil, width)
+	}
 	activation, err := file("activation.commit", 32+rows*bn254.SizeOfG1AffineCompressed)
 	if err != nil {
 		return err
@@ -408,7 +454,9 @@ func proveCompact(s scope, start time.Time, tag [32]byte, activation []byte, wid
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(encodePoints(computed), activation[32:]) {
+	if activation == nil {
+		activation = append(tag[:], encodePoints(computed)...)
+	} else if !bytes.Equal(encodePoints(computed), activation[32:]) {
 		return errors.New("activation commitment differs from the independently issued input")
 	}
 	right, err := verifiedWeights(s)
@@ -440,16 +488,7 @@ func proveCompact(s scope, start time.Time, tag [32]byte, activation []byte, wid
 	expected := evaluateRaw(raw, coords)
 	commitSeconds := time.Since(begin).Seconds()
 	begin = time.Now()
-	basis := eqBasis(coords)
-	folded := make(polynomial.MultiLin, s.K)
-	_ = parallelLanes(s.K, func(row int) error {
-		var term fr.Element
-		for col := range s.N {
-			term.SetInt64(int64(right[row*s.N+col])).Mul(&term, &basis[col])
-			folded[row].Add(&folded[row], &term)
-		}
-		return nil
-	})
+	folded := foldProjectionWeights(s.K, s.N, right, coords)
 	foldSeconds := time.Since(begin).Seconds()
 	begin = time.Now()
 	matrix, err := compactClaims(s, statement, expected, coords, nil, nil,
@@ -458,7 +497,7 @@ func proveCompact(s scope, start time.Time, tag [32]byte, activation []byte, wid
 		return err
 	}
 	matrixSeconds := time.Since(begin).Seconds()
-	bridge, keyLoad, rescaleSeconds, err := proveRescale(rescaleWitness(raw, coords, rawHash, roundedHash, expected))
+	bridge, keyLoad, rescaleSeconds, err := proveGroth16(rescaleWitness(raw, coords, rawHash, roundedHash, expected))
 	if err != nil {
 		return err
 	}
@@ -476,6 +515,20 @@ func proveCompact(s scope, start time.Time, tag [32]byte, activation []byte, wid
 		"gkr_seconds": matrixSeconds, "key_load_seconds": keyLoad, "rescale_seconds": rescaleSeconds,
 		"serialize_seconds": time.Since(begin).Seconds(), "proof_bytes": proof.Len(), "rescale_bytes": len(bridge),
 		"scope_pin": hex.EncodeToString(tag[:])})
+}
+
+func foldProjectionWeights(k, n int, right []int32, coords []fr.Element) polynomial.MultiLin {
+	basis := eqBasis(coords)
+	folded := make(polynomial.MultiLin, k)
+	_ = parallelLanes(k, func(row int) error {
+		var term fr.Element
+		for col := range n {
+			term.SetInt64(int64(right[row*n+col])).Mul(&term, &basis[col])
+			folded[row].Add(&folded[row], &term)
+		}
+		return nil
+	})
+	return folded
 }
 
 func verifyCompact(s scope, start time.Time, tag [32]byte, activation []byte, activationRows, weights []bn254.G1Affine) error {

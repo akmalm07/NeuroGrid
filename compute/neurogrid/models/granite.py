@@ -1,6 +1,5 @@
 """The pinned IBM Granite BF16 inference runtime."""
 
-import hashlib
 import json
 import math
 import os
@@ -19,6 +18,8 @@ from transformers import AutoTokenizer, DynamicCache, GraniteConfig
 from transformers.models.granite.modeling_granite import (
     GraniteDecoderLayer, GraniteRMSNorm, GraniteRotaryEmbedding,
 )
+
+from neurogrid.serialization import digest_file
 
 from .activation import DTYPE, pack, unpack
 from .manifest import CONTEXT, LAST_SHARD, MANIFEST, MODEL, REVISION, SHARD_COUNT, WINDOW
@@ -94,8 +95,7 @@ def checkpoint() -> Path:
 
 @lru_cache(maxsize=32)
 def hash_file(path: Path, size: int, modified_ns: int) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+    return digest_file(path, block_size=8 << 20 if size > 64 << 20 else None)
 
 
 def verified_file(path: Path, name: str) -> Path:
@@ -255,6 +255,13 @@ class Granite:
 
     def generate(self, prompt: str, *, max_tokens: int = 16) -> Generation:
         tokens = tokenize_prompt(self.tokenizer, prompt)
+        generated = self.generate_tokens(tokens, max_tokens=max_tokens)
+        return {"text": self.tokenizer.decode(generated, skip_special_tokens=True), "tokens": generated,
+                "model": MODEL, "revision": REVISION, "execution": "bf16-reference"}
+
+    def generate_tokens(self, tokens: list[int], *, max_tokens: int = 16) -> list[int]:
+        if not tokens or any(type(token) is not int or not 0 <= token < VOCAB for token in tokens):
+            raise ValueError("Invalid Granite prompt token IDs")
         if type(max_tokens) is not int or not 1 <= max_tokens <= CONTEXT - len(tokens):
             raise ValueError("Generation length exceeds the available context")
         generated: list[int] = []
@@ -272,5 +279,4 @@ class Granite:
             finally:
                 for stage in self.partitions:
                     stage.caches.pop("", None)
-        return {"text": self.tokenizer.decode(generated, skip_special_tokens=True), "tokens": generated,
-                "model": MODEL, "revision": REVISION, "execution": "bf16-reference"}
+        return generated

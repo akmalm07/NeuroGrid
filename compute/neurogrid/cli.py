@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from . import api, benchmarks
+from .proofs import granite_layer, granite_run
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -31,6 +32,10 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("binary", "public", "request", "receipt"):
         compact.add_argument(name, type=Path)
     compact.add_argument("--output", type=Path)
+    layer = modes.add_parser("granite-layer", help="Issue, trace, prove and verify one Granite decode layer")
+    granite_layer.add_commands(layer)
+    run = modes.add_parser("granite-run", help="Capture and verify a Granite Q18 prompt-to-reply proof envelope")
+    granite_run.add_commands(run)
     benchmark = modes.add_parser("benchmark", help="Run a reproducible proof benchmark")
     benchmark.add_argument("name", choices=benchmarks.COMMANDS)
     benchmark.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -53,6 +58,10 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps(api.verify_small(args.public, args.request, args.bundle)))
             case "verify-projection":
                 api.verify_compact(args.binary, args.public, args.request, args.receipt, output=args.output)
+            case "granite-layer":
+                granite_layer.dispatch(args)
+            case "granite-run":
+                granite_run.dispatch(args)
             case "benchmark":
                 benchmarks.run(args.name, args.arguments)
     except ModuleNotFoundError as error:

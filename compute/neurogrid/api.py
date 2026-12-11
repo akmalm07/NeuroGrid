@@ -1,6 +1,7 @@
 """Local inference and proof APIs. Verification loads only its selected backend."""
 
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -76,3 +77,26 @@ def verify_compact(binary: Path, public: Path, request: Path, receipt: Path,
     from .proofs.compact import verify
 
     return verify(binary.resolve(), public, request, receipt, output)
+
+
+def verify_granite_layer(binary: Path, public: Path, request: Path, bundle: Path, *,
+                         verified_state: Path | None = None) -> dict:
+    """Authenticate the Q18 layer output and next-cache root without the checkpoint."""
+    from .proofs.granite_layer import verify
+
+    return verify(binary.resolve(), public, request, bundle, verified_state=verified_state)
+
+
+def verify_granite_chain(binary: Path, segments: Sequence[tuple[Path, Path, Path]],
+                         first_layer: int, last_layer: int) -> dict:
+    """Authenticate consecutive Granite layer receipts and the activation handoffs."""
+    from .proofs.granite_layer import verify_chain
+
+    return verify_chain(binary.resolve(), segments, first_layer, last_layer)
+
+
+def verify_granite_run(binary: Path, public: Path, request: Path, bundle: Path) -> dict:
+    """Verify the issued Granite prompt-to-reply statement from a public-opening envelope."""
+    from .proofs.granite_run import verify
+
+    return verify(binary.resolve(), public, request, bundle)

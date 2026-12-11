@@ -2,7 +2,7 @@
 
 NeuroGrid is a research framework for efficient, cryptographically verifiable LLM inference. It uses the original, pinned IBM Granite 4.2 8B weights and a BF16 reference runtime. The proof experiments retain exact Q18 arithmetic, verified tensor openings, and independently issued proof statements.
 
-The segmented small transformer proves two generated tokens, including cached attention and greedy token selection. The compact Granite backend proves the real layer-zero Q, K and V projections. Full Granite attention, authenticated KV transitions, layer proofs, and complete token proofs are open research milestones.
+The segmented small transformer proves two generated tokens, including cached attention and greedy token selection. Granite's Q18 backend has independently verified two real layers and their activation handoff. The `granite-run` experiment composes checkpoint-bound embeddings, all layer and cache transitions, and greedy token selection in a public-opening proof envelope. See the architecture record for measured coverage and the remaining zero-knowledge and aggregation work.
 
 ## Start here
 
@@ -43,6 +43,8 @@ print(verify_small(root / "public", request, bundle))
 ```
 
 Use `load_granite` to reuse a loaded reference model and `verify_compact` to check a projection independently of the checkpoint. `neurogrid.benchmarks.run(name, arguments)` runs the same benchmarks as the CLI. The compact path uses the native Go executable. Node is used for the optional Kimchi and historical headless WASI baselines.
+
+Use `neurogrid granite-layer` to issue a decode-layer request, capture a Q18 trace, prove from that trace, and verify in a process with only the native binary, public installation, issued request, and receipt. The same workflow can pass the verified activation to the next worker. See the [layer receipt walkthrough](docs/reproducibility.md#granite-decode-layer-receipts).
 
 ## Layout
 

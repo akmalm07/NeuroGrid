@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"math/bits"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -141,28 +145,58 @@ func saveArtifact(name string, write func(io.Writer) (int64, error)) error {
 	if err != nil {
 		return err
 	}
-	_, writeErr := write(f)
-	return errors.Join(writeErr, f.Close())
+	buffer := bufio.NewWriterSize(f, 1<<20)
+	_, writeErr := write(buffer)
+	return errors.Join(writeErr, buffer.Flush(), f.Close())
 }
 
 func loadArtifact(name string, artifact io.ReaderFrom) error {
-	f, err := os.Open(jobFile(name))
+	return loadFrom(jobFile(name), artifact)
+}
+
+func loadFrom(path string, artifact io.ReaderFrom) error {
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if _, err := artifact.ReadFrom(f); err != nil {
+	reader := bufio.NewReaderSize(f, 1<<16)
+	if _, err := artifact.ReadFrom(reader); err != nil {
 		return err
 	}
-	if n, err := f.Read(make([]byte, 1)); n != 0 || err != io.EOF {
-		return fmt.Errorf("trailing data in %s", name)
+	if _, err := reader.ReadByte(); err != io.EOF {
+		return fmt.Errorf("trailing data in %s", filepath.Base(path))
 	}
 	return nil
 }
 
+func fileDigest(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func provingKeyFile(name string) string {
+	if directory := os.Getenv("NEUROGRID_COMPACT_KEY_ROOT"); directory != "" {
+		return filepath.Join(directory, name)
+	}
+	return jobFile(name)
+}
+
 func setupRescale(n int) error {
+	return setupGroth16(newRescaleCircuit(n, false), "compact_key")
+}
+
+func setupGroth16(circuit frontend.Circuit, phase string) error {
 	start := time.Now()
-	cs, err := frontend.Compile(fr.Modulus(), r1cs.NewBuilder, newRescaleCircuit(n, false))
+	cs, err := frontend.Compile(fr.Modulus(), r1cs.NewBuilder, circuit)
 	if err != nil {
 		return err
 	}
@@ -182,14 +216,14 @@ func setupRescale(n int) error {
 			return err
 		}
 	}
-	provingKey, err := os.ReadFile(jobFile("rescale.pk"))
+	pin, err := fileDigest(jobFile("rescale.pk"))
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(jobFile("rescale.pk.sha256"), []byte(digest(provingKey)), 0600); err != nil {
+	if err := os.WriteFile(jobFile("rescale.pk.sha256"), []byte(pin), 0600); err != nil {
 		return err
 	}
-	return reportCompact("compact_key", map[string]any{"constraints": cs.GetNbConstraints(),
+	return reportCompact(phase, map[string]any{"constraints": cs.GetNbConstraints(),
 		"compile_seconds": compileSeconds, "keygen_seconds": keySeconds, "serialize_seconds": time.Since(start).Seconds()})
 }
 
@@ -198,24 +232,25 @@ func loadPinnedProvingKey(key groth16.ProvingKey) error {
 	// inputs. A digest match authenticates all encoded points before loading
 	// them. Verification keys and untrusted proofs always use checked decoders.
 	pin := os.Getenv("NEUROGRID_COMPACT_KEY_PIN")
+	path := provingKeyFile("rescale.pk")
 	if pin == "" {
-		return loadArtifact("rescale.pk", key)
+		return loadFrom(path, key)
 	}
 	if len(pin) != 64 {
 		return errors.New("invalid trusted proving-key pin")
 	}
-	info, err := os.Stat(jobFile("rescale.pk"))
+	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
-	if info.Size() <= 0 || info.Size() > 512<<20 {
+	if info.Size() <= 0 || info.Size() > 1<<30 {
 		return errors.New("invalid pinned proving key size")
 	}
-	data, err := file("rescale.pk", int(info.Size()))
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	if digest(data) != pin {
+	if int64(len(data)) != info.Size() || digest(data) != pin {
 		return errors.New("proving key differs from its trusted installation pin")
 	}
 	reader := bytes.NewReader(data)
@@ -238,11 +273,12 @@ type rescaleKeys struct {
 var loadedRescale rescaleKeys
 
 func loadProvingState() (rescaleKeys, error) {
-	csInfo, err := os.Stat(jobFile("rescale.r1cs"))
+	csPath, pkPath := provingKeyFile("rescale.r1cs"), provingKeyFile("rescale.pk")
+	csInfo, err := os.Stat(csPath)
 	if err != nil {
 		return rescaleKeys{}, err
 	}
-	pkInfo, err := os.Stat(jobFile("rescale.pk"))
+	pkInfo, err := os.Stat(pkPath)
 	if err != nil {
 		return rescaleKeys{}, err
 	}
@@ -252,8 +288,8 @@ func loadProvingState() (rescaleKeys, error) {
 	if same(csInfo, loadedRescale.csInfo) && same(pkInfo, loadedRescale.pkInfo) {
 		return loadedRescale, nil
 	}
-	state := rescaleKeys{groth16.NewCS(ecc.BN254), groth16.NewProvingKey(ecc.BN254), csInfo, pkInfo}
-	if err := loadArtifact("rescale.r1cs", state.cs); err != nil {
+	state := rescaleKeys{groth16.NewCS(ecc.BN254), newBlockProvingKey(), csInfo, pkInfo}
+	if err := loadFrom(csPath, state.cs); err != nil {
 		return rescaleKeys{}, err
 	}
 	if err := loadPinnedProvingKey(state.pk); err != nil {
@@ -263,7 +299,7 @@ func loadProvingState() (rescaleKeys, error) {
 	return state, nil
 }
 
-func proveRescale(c *rescaleCircuit) ([]byte, float64, float64, error) {
+func proveGroth16(c frontend.Circuit) ([]byte, float64, float64, error) {
 	start := time.Now()
 	state, err := loadProvingState()
 	if err != nil {
@@ -275,7 +311,7 @@ func proveRescale(c *rescaleCircuit) ([]byte, float64, float64, error) {
 	if err != nil {
 		return nil, loadSeconds, 0, err
 	}
-	proof, err := groth16.Prove(state.cs, state.pk, witness)
+	proof, err := proveBlockGroth16(state, witness)
 	if err != nil {
 		return nil, loadSeconds, 0, err
 	}
@@ -287,11 +323,22 @@ func proveRescale(c *rescaleCircuit) ([]byte, float64, float64, error) {
 }
 
 func verifyRescale(data []byte, c *rescaleCircuit) error {
-	// This circuit has no Groth16 wire commitments. Reject noncanonical
-	// encodings before the upstream decoder reads a variable-length vector.
-	if len(data) != 164 || binary.BigEndian.Uint32(data[128:132]) != 0 ||
-		data[0]>>6 == 0 || data[32]>>6 == 0 || data[96]>>6 == 0 || data[132]>>6 == 0 {
-		return errors.New("invalid batched rescale proof encoding")
+	if err := verifyGroth16(data, c, 0); err != nil {
+		return fmt.Errorf("batched rescale proof rejected: %w", err)
+	}
+	return nil
+}
+
+func verifyGroth16(data []byte, c frontend.Circuit, commitments int) error {
+	// Reject noncanonical encodings before the decoder allocates its vector.
+	if len(data) != 164+32*commitments || binary.BigEndian.Uint32(data[128:132]) != uint32(commitments) ||
+		data[0]>>6 == 0 || data[32]>>6 == 0 || data[96]>>6 == 0 {
+		return errors.New("invalid Groth16 proof encoding")
+	}
+	for offset := 132; offset < len(data); offset += 32 {
+		if data[offset]>>6 == 0 {
+			return errors.New("invalid Groth16 commitment encoding")
+		}
 	}
 	proof, vk := groth16.NewProof(ecc.BN254), groth16.NewVerifyingKey(ecc.BN254)
 	reader := bytes.NewReader(data)
@@ -305,8 +352,5 @@ func verifyRescale(data []byte, c *rescaleCircuit) error {
 	if err != nil {
 		return err
 	}
-	if err := groth16.Verify(proof, vk, witness); err != nil {
-		return fmt.Errorf("batched rescale proof rejected: %w", err)
-	}
-	return nil
+	return groth16.Verify(proof, vk, witness)
 }

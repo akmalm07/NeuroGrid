@@ -21,12 +21,16 @@ OPENINGS = ("left.bin", "right.bin", "raw.bin", "rounded.bin")
 RECEIPT = "projection.proof"
 
 
-def command(binary: Path, operation: str, *jobs: Path, key_pin: str | None = None) -> list[dict]:
+def command(binary: Path, operation: str, *jobs: Path, key_pin: str | None = None,
+            key_root: Path | None = None, emit: bool = True) -> list[dict]:
     start = time.perf_counter()
     env = os.environ.copy()
     env.pop("NEUROGRID_COMPACT_KEY_PIN", None)
+    env.pop("NEUROGRID_COMPACT_KEY_ROOT", None)
     if key_pin is not None:
         env["NEUROGRID_COMPACT_KEY_PIN"] = key_pin
+    if key_root is not None:
+        env["NEUROGRID_COMPACT_KEY_ROOT"] = str(key_root.resolve())
     with subprocess.Popen([str(binary), operation, *map(str, jobs)], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env) as process:
         stdout, stderr = process.communicate()
@@ -37,10 +41,11 @@ def command(binary: Path, operation: str, *jobs: Path, key_pin: str | None = Non
     reports = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
     if len(reports) != len(jobs):
         raise RuntimeError(f"Expected a benchmark report for every {operation} job")
-    for report in reports:
-        print(json.dumps(report), flush=True)
-    print(json.dumps({"phase": f"{operation}_process", "seconds": time.perf_counter() - start,
-                      "jobs": len(jobs), **peak}), flush=True)
+    if emit:
+        for report in reports:
+            print(json.dumps(report), flush=True)
+        print(json.dumps({"phase": f"{operation}_process", "seconds": time.perf_counter() - start,
+                          "jobs": len(jobs), **peak}), flush=True)
     return reports
 
 
@@ -51,12 +56,24 @@ def copy_files(source: Path, target: Path, names: tuple[str, ...]) -> None:
 
 def link_files(source: Path, target: Path, names: tuple[str, ...]) -> None:
     for name in names:
-        try:
-            os.link(source / name, target / name)
-        except OSError as error:
-            if error.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP):
-                raise
-            shutil.copyfile(source / name, target / name)
+        link_file(source / name, target / name)
+
+
+def link_file(source: Path, target: Path) -> None:
+    try:
+        os.link(source, target)
+    except OSError as error:
+        if error.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP):
+            raise
+        shutil.copyfile(source, target)
+
+
+def reference_weight(source: Path, target: Path) -> None:
+    """Stage a trusted, digest-checked worker weight without copying across mounts."""
+    try:
+        target.symlink_to(source.resolve(strict=True))
+    except OSError:
+        link_file(source, target)
 
 
 def setup(binary: Path, fixture: Path, model: Path) -> None:

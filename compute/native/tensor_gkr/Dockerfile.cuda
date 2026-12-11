@@ -1,0 +1,29 @@
+FROM golang:1.26 AS go-toolchain
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04 AS icicle-toolchain
+
+ARG CUDA_ARCH=75
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:$PATH \
+    GOTOOLCHAIN=local \
+    CGO_LDFLAGS="-L/usr/local/lib -licicle_device -lstdc++ -lm -Wl,-rpath=/usr/local/lib" \
+    ICICLE_BACKEND_INSTALL_DIR=/usr/local/lib/backend
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates clang cmake ninja-build python3 && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download && \
+    go list -m -f '{{.Dir}}' github.com/ingonyama-zk/icicle-gnark/v3 > /tmp/icicle-source && \
+    cmake -S "$(cat /tmp/icicle-source)/icicle" -B /tmp/icicle-build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+    -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} -DCUDA_ARCH=${CUDA_ARCH} -DCURVE=bn254 \
+    -DCPU_BACKEND=OFF -DCUDA_BACKEND=ON && \
+    cmake --build /tmp/icicle-build --target install --parallel 3 && \
+    rm -rf /tmp/icicle-build /tmp/icicle-source
+
+FROM icicle-toolchain
+COPY . .
+# Empty flags for the CPU build keep its verifier independent of ICICLE.
+RUN go build -tags=icicle -trimpath -o /usr/local/bin/neurogrid-cuda . && \
+    CGO_ENABLED=0 CGO_LDFLAGS= go build -trimpath -o /usr/local/bin/neurogrid-cpu .

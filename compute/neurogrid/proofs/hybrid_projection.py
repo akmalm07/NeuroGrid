@@ -8,10 +8,10 @@ from tempfile import TemporaryDirectory
 import time
 
 from neurogrid.metrics import peak_child
+from neurogrid.proofs import TENSOR_PROJECTION_PROTOCOL as PROTOCOL
 from neurogrid.proofs.rescale import run
 from neurogrid.serialization import read_json
 
-PROTOCOL = "neurogrid-public-q18-gkr-v1"
 FILES = ("left.bin", "right.bin", "raw.bin", "rounded.bin")
 
 
